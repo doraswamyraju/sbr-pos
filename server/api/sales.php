@@ -84,6 +84,46 @@ function findSaleItemsTable($conn) {
     return null;
 }
 
+function findMatchingColumn($cols, $candidates) {
+    foreach ($candidates as $cand) {
+        foreach ($cols as $c) {
+            if (strtolower($c) === strtolower($cand)) {
+                return $c;
+            }
+        }
+    }
+    return null;
+}
+
+function resolveProductStockColumn($conn) {
+    $productCols = getTableColumns($conn, 'products');
+    return findMatchingColumn($productCols, ['stock_level', 'stock']);
+}
+
+function buildSaleItemsSelectExpressions($cols) {
+    $hasProductNameCol = in_array('product_name', $cols);
+    $hasNameCol = in_array('name', $cols);
+    $nameExpr = "COALESCE(NULLIF(p.name, ''), 'Item')";
+    if ($hasProductNameCol && $hasNameCol) {
+        $nameExpr = "COALESCE(NULLIF(p.name, ''), NULLIF(si.product_name, ''), NULLIF(si.name, ''), 'Item')";
+    } elseif ($hasProductNameCol) {
+        $nameExpr = "COALESCE(NULLIF(p.name, ''), NULLIF(si.product_name, ''), 'Item')";
+    } elseif ($hasNameCol) {
+        $nameExpr = "COALESCE(NULLIF(p.name, ''), NULLIF(si.name, ''), 'Item')";
+    }
+
+    $priceExpr = "0";
+    if (in_array('price', $cols) && in_array('unit_price', $cols)) {
+        $priceExpr = "COALESCE(si.price, si.unit_price, 0)";
+    } elseif (in_array('price', $cols)) {
+        $priceExpr = "COALESCE(si.price, 0)";
+    } elseif (in_array('unit_price', $cols)) {
+        $priceExpr = "COALESCE(si.unit_price, 0)";
+    }
+
+    return [$nameExpr, $priceExpr];
+}
+
 // Automatically ensure required columns exist in sales and sale_items
 function ensureDatabaseSchema($conn) {
     static $ensured = false;
@@ -260,32 +300,9 @@ if ($method === 'GET') {
             $items = [];
             if ($foundItemsTable) {
                 $cols = getTableColumns($conn, $foundItemsTable);
-                $linkCol = null;
-                foreach (['sale_id','invoice_id','order_id'] as $cand) {
-                    foreach ($cols as $c) {
-                        if (strtolower($c) === strtolower($cand)) { $linkCol = $c; break 2; }
-                    }
-                }
+                $linkCol = findMatchingColumn($cols, ['sale_id','invoice_id','order_id']);
                 if ($linkCol) {
-                    $hasProductNameCol = in_array('product_name', $cols);
-                    $hasNameCol = in_array('name', $cols);
-                    $nameExpr = "COALESCE(NULLIF(p.name, ''), 'Item')";
-                    if ($hasProductNameCol && $hasNameCol) {
-                        $nameExpr = "COALESCE(NULLIF(p.name, ''), NULLIF(si.product_name, ''), NULLIF(si.name, ''), 'Item')";
-                    } elseif ($hasProductNameCol) {
-                        $nameExpr = "COALESCE(NULLIF(p.name, ''), NULLIF(si.product_name, ''), 'Item')";
-                    } elseif ($hasNameCol) {
-                        $nameExpr = "COALESCE(NULLIF(p.name, ''), NULLIF(si.name, ''), 'Item')";
-                    }
-
-                    $priceExpr = "0";
-                    if (in_array('price', $cols) && in_array('unit_price', $cols)) {
-                        $priceExpr = "COALESCE(si.price, si.unit_price, 0)";
-                    } elseif (in_array('price', $cols)) {
-                        $priceExpr = "COALESCE(si.price, 0)";
-                    } elseif (in_array('unit_price', $cols)) {
-                        $priceExpr = "COALESCE(si.unit_price, 0)";
-                    }
+                    list($nameExpr, $priceExpr) = buildSaleItemsSelectExpressions($cols);
 
                     $stmtItems = $conn->prepare("SELECT si.*, {$nameExpr} as product_name, {$priceExpr} as price FROM `{$foundItemsTable}` si LEFT JOIN `products` p ON si.product_id = p.id WHERE si.`$linkCol` = ?");
                     $stmtItems->bind_param("i", $saleId);
@@ -356,10 +373,57 @@ if ($method === 'GET') {
 
     $tot = floatval($data['total_amount'] ?? 0);
     $dsc = floatval($data['discount'] ?? 0);
+    $data['total_amount'] = $tot;
+    $data['discount'] = $dsc;
     if (!isset($data['payable_amount']) || floatval($data['payable_amount']) <= 0) {
         $data['payable_amount'] = max(0, $tot - $dsc);
+    } else {
+        $data['payable_amount'] = floatval($data['payable_amount']);
     }
-    $data['discount'] = $dsc;
+
+    // Normalize boolean / integer / foreign-key fields safely
+    $userId = isset($data['user_id']) ? intval($data['user_id']) : 1;
+    if ($userId <= 0) {
+        $userId = 1;
+    }
+    $chkUser = $conn->prepare("SELECT `id` FROM `users` WHERE `id` = ? LIMIT 1");
+    if ($chkUser) {
+        $chkUser->bind_param("i", $userId);
+        if ($chkUser->execute()) {
+            $resUser = $chkUser->get_result();
+            if (!$resUser || $resUser->num_rows === 0) {
+                $fallbackRes = $conn->query("SELECT `id` FROM `users` ORDER BY `id` ASC LIMIT 1");
+                if ($fallbackRes && ($uRow = $fallbackRes->fetch_assoc())) {
+                    $userId = intval($uRow['id']);
+                }
+            }
+        }
+        $chkUser->close();
+    }
+    $data['user_id'] = $userId;
+
+    if (isset($data['customer_id'])) {
+        $cid = intval($data['customer_id']);
+        if ($cid <= 0) {
+            $data['customer_id'] = null;
+        } else {
+            $chkCust = $conn->prepare("SELECT `id` FROM `customers` WHERE `id` = ? LIMIT 1");
+            if ($chkCust) {
+                $chkCust->bind_param("i", $cid);
+                if ($chkCust->execute()) {
+                    $resCust = $chkCust->get_result();
+                    $data['customer_id'] = ($resCust && $resCust->num_rows > 0) ? $cid : null;
+                } else {
+                    $data['customer_id'] = null;
+                }
+                $chkCust->close();
+            } else {
+                $data['customer_id'] = $cid;
+            }
+        }
+    }
+
+    $data['is_gst_customer'] = !empty($data['is_gst_customer']) ? 1 : 0;
 
     ensureDatabaseSchema($conn);
 
@@ -387,24 +451,22 @@ if ($method === 'GET') {
         $paramValues = [];
 
         foreach ($candidates as $payloadKey => $cands) {
-            $found = null;
-            foreach ($cands as $cand) {
-                foreach ($salesCols as $sc) {
-                    if (strtolower($sc) === strtolower($cand)) { $found = $sc; break 2; }
-                }
-            }
+            $found = findMatchingColumn($salesCols, $cands);
             if ($found && isset($data[$payloadKey])) {
+                $val = $data[$payloadKey];
                 $insertCols[] = "`$found`";
                 $insertVals[] = "?";
-                $paramValues[] = $data[$payloadKey];
-                // Guess param type
-                if (is_int($data[$payloadKey])) {
+                if (is_bool($val)) {
+                    $val = $val ? 1 : 0;
                     $paramTypes .= 'i';
-                } elseif (is_float($data[$payloadKey]) || is_numeric($data[$payloadKey])) {
+                } elseif (is_int($val)) {
+                    $paramTypes .= 'i';
+                } elseif (is_float($val) || is_numeric($val)) {
                     $paramTypes .= 'd';
                 } else {
                     $paramTypes .= 's';
                 }
+                $paramValues[] = $val;
             }
         }
 
@@ -417,37 +479,83 @@ if ($method === 'GET') {
 
         $sql = "INSERT INTO `$salesTable` (" . implode(",", $insertCols) . ") VALUES (" . implode(",", $insertVals) . ")";
         $stmt = $conn->prepare($sql);
+        if (!$stmt) {
+            throw new Exception("Failed to prepare sale insert: " . $conn->error);
+        }
         $stmt->bind_param($paramTypes, ...$paramValues);
-        $stmt->execute();
+        if (!$stmt->execute()) {
+            $err = $stmt->error ?: $conn->error;
+            $stmt->close();
+            throw new Exception("Failed to insert sale: " . $err);
+        }
         $saleId = $conn->insert_id;
+        $stmt->close();
 
         if (!$saleId || $saleId <= 0) {
-            throw new Exception("Sale insert did not return a valid ID.");
+            throw new Exception("Sale insert did not return a valid ID. Error: " . $conn->error);
         }
 
         $foundItemsTable = findSaleItemsTable($conn);
+        $stockCol = resolveProductStockColumn($conn);
 
         $insertedItems = [];
+        $itemCols = $foundItemsTable ? getTableColumns($conn, $foundItemsTable) : [];
+        $available = [];
         if ($foundItemsTable) {
-            $itemCols = getTableColumns($conn, $foundItemsTable);
-            $available = [];
             foreach (['sale_id'=>['sale_id','invoice_id','order_id'],'product_id'=>['product_id','pid','item_id'],'product_name'=>['product_name','name','title'],'quantity'=>['quantity','qty','q']] as $k=>$cands) {
-                foreach ($cands as $cand) {
-                    foreach ($itemCols as $ic) {
-                        if (strtolower($ic) === strtolower($cand)) { $available[$k] = $ic; break 2; }
+                $matched = findMatchingColumn($itemCols, $cands);
+                if ($matched) {
+                    $available[$k] = $matched;
+                }
+            }
+        }
+
+        foreach ($cartItemsList as $it) {
+            $itId = $it['product_id'] ?? $it['id'] ?? $it['pid'] ?? null;
+            $itIdInt = is_numeric($itId) ? intval($itId) : 0;
+            $itName = $it['product_name'] ?? $it['name'] ?? $it['title'] ?? 'Item';
+            $itQty = intval($it['quantity'] ?? $it['qty'] ?? $it['q'] ?? 1);
+            $itPrice = floatval($it['price'] ?? $it['unit_price'] ?? $it['rate'] ?? 0);
+
+            // Deduct product inventory inside transaction when linked to a valid product
+            if ($stockCol && $itIdInt > 0 && $itQty > 0) {
+                $chkProd = $conn->prepare("SELECT `id`, `name`, `{$stockCol}` AS current_stock FROM `products` WHERE `id` = ? FOR UPDATE");
+                if (!$chkProd) {
+                    throw new Exception("Failed to prepare stock check: " . $conn->error);
+                }
+                $chkProd->bind_param("i", $itIdInt);
+                if (!$chkProd->execute()) {
+                    $err = $chkProd->error ?: $conn->error;
+                    $chkProd->close();
+                    throw new Exception("Product stock check failed: " . $err);
+                }
+                $prodRes = $chkProd->get_result();
+                $prodRow = $prodRes ? $prodRes->fetch_assoc() : null;
+                $chkProd->close();
+
+                if ($prodRow) {
+                    $currentStock = intval($prodRow['current_stock'] ?? 0);
+                    if ($currentStock < $itQty) {
+                        throw new Exception("Insufficient stock for '" . ($prodRow['name'] ?? $itName) . "'. Available: {$currentStock}, Requested: {$itQty}", 400);
                     }
+                    $updStock = $conn->prepare("UPDATE `products` SET `{$stockCol}` = `{$stockCol}` - ? WHERE `id` = ?");
+                    if (!$updStock) {
+                        throw new Exception("Failed to prepare stock deduction: " . $conn->error);
+                    }
+                    $updStock->bind_param("ii", $itQty, $itIdInt);
+                    if (!$updStock->execute()) {
+                        $err = $updStock->error ?: $conn->error;
+                        $updStock->close();
+                        throw new Exception("Failed to deduct stock: " . $err);
+                    }
+                    $updStock->close();
                 }
             }
 
-            foreach ($cartItemsList as $it) {
-                $itId = $it['product_id'] ?? $it['id'] ?? $it['pid'] ?? null;
-                $itName = $it['product_name'] ?? $it['name'] ?? $it['title'] ?? 'Item';
-                $itQty = intval($it['quantity'] ?? $it['qty'] ?? $it['q'] ?? 1);
-                $itPrice = floatval($it['price'] ?? $it['unit_price'] ?? $it['rate'] ?? 0);
-
+            if ($foundItemsTable) {
                 $icols = []; $ivals = []; $iparams = []; $iParamTypes = '';
                 if (isset($available['sale_id'])) { $icols[]="`{$available['sale_id']}`"; $ivals[]="?"; $iparams[]=$saleId; $iParamTypes .= 'i'; }
-                if (isset($available['product_id'])) { $icols[]="`{$available['product_id']}`"; $ivals[]="?"; $iparams[]=$itId; $iParamTypes .= 'i'; }
+                if (isset($available['product_id']) && $itIdInt > 0) { $icols[]="`{$available['product_id']}`"; $ivals[]="?"; $iparams[]=$itIdInt; $iParamTypes .= 'i'; }
                 if (isset($available['product_name'])) { $icols[]="`{$available['product_name']}`"; $ivals[]="?"; $iparams[]=$itName; $iParamTypes .= 's'; }
                 if (isset($available['quantity'])) { $icols[]="`{$available['quantity']}`"; $ivals[]="?"; $iparams[]=$itQty; $iParamTypes .= 'i'; }
                 
@@ -462,12 +570,32 @@ if ($method === 'GET') {
                 if (!empty($icols)) {
                     $sqlIt = "INSERT INTO `{$foundItemsTable}` (" . implode(",", $icols) . ") VALUES (" . implode(",", $ivals) . ")";
                     $stmti = $conn->prepare($sqlIt);
+                    if (!$stmti) {
+                        throw new Exception("Failed to prepare sale item insert: " . $conn->error);
+                    }
                     $stmti->bind_param($iParamTypes, ...$iparams);
+                    $execOk = false;
+                    $execErr = '';
+                    $execErrno = 0;
                     try {
-                        $stmti->execute();
-                        $insertedItems[] = $conn->insert_id;
+                        $execOk = $stmti->execute();
+                        if (!$execOk) {
+                            $execErr = $stmti->error;
+                            $execErrno = $stmti->errno;
+                        }
                     } catch (mysqli_sql_exception $ex) {
-                        if (strpos($ex->getMessage(), 'foreign key') !== false && isset($available['product_id'])) {
+                        $execOk = false;
+                        $execErr = $ex->getMessage();
+                        $execErrno = $ex->getCode();
+                    }
+
+                    if ($execOk) {
+                        $insertedItems[] = $conn->insert_id;
+                        $stmti->close();
+                    } else {
+                        $stmti->close();
+                        $isFkError = ($execErrno === 1452 || stripos($execErr, 'foreign key') !== false);
+                        if ($isFkError && isset($available['product_id'])) {
                             $altCols = []; $altVals = []; $altParams = []; $altTypes = '';
                             foreach ($icols as $idx => $col) {
                                 if (strpos($col, $available['product_id']) === false) {
@@ -477,20 +605,23 @@ if ($method === 'GET') {
                                     $altTypes .= $iParamTypes[$idx];
                                 }
                             }
-                            try {
-                                if (!empty($altCols)) {
-                                    $sqlAlt = "INSERT INTO `{$foundItemsTable}` (" . implode(",", $altCols) . ") VALUES (" . implode(",", $altVals) . ")";
-                                    $stmtAlt = $conn->prepare($sqlAlt);
+                            if (!empty($altCols)) {
+                                $sqlAlt = "INSERT INTO `{$foundItemsTable}` (" . implode(",", $altCols) . ") VALUES (" . implode(",", $altVals) . ")";
+                                $stmtAlt = $conn->prepare($sqlAlt);
+                                if ($stmtAlt) {
                                     $stmtAlt->bind_param($altTypes, ...$altParams);
-                                    $stmtAlt->execute();
-                                    $insertedItems[] = $conn->insert_id;
-                                    continue;
+                                    if ($stmtAlt->execute()) {
+                                        $insertedItems[] = $conn->insert_id;
+                                        $stmtAlt->close();
+                                        continue;
+                                    }
+                                    $altErr = $stmtAlt->error;
+                                    $stmtAlt->close();
+                                    error_log("sale items alternate insert failed: " . $altErr);
                                 }
-                            } catch (mysqli_sql_exception $innerEx) {
-                                error_log("sale items alternate insert failed: " . $innerEx->getMessage());
                             }
                         }
-                        error_log("sale items insert error: " . $ex->getMessage());
+                        throw new Exception("Failed to insert sale item: " . $execErr);
                     }
                 }
             }
@@ -536,32 +667,9 @@ if ($method === 'GET') {
         $itemsForReceipt = [];
         if ($foundItemsTable) {
             $cols = getTableColumns($conn, $foundItemsTable);
-            $linkCol = null;
-            foreach (['sale_id','invoice_id','order_id'] as $cand) {
-                foreach ($cols as $c) {
-                    if (strtolower($c) === strtolower($cand)) { $linkCol = $c; break 2; }
-                }
-            }
+            $linkCol = findMatchingColumn($cols, ['sale_id','invoice_id','order_id']);
             if ($linkCol) {
-                $hasProductNameCol = in_array('product_name', $cols);
-                $hasNameCol = in_array('name', $cols);
-                $nameExpr = "COALESCE(NULLIF(p.name, ''), 'Item')";
-                if ($hasProductNameCol && $hasNameCol) {
-                    $nameExpr = "COALESCE(NULLIF(p.name, ''), NULLIF(si.product_name, ''), NULLIF(si.name, ''), 'Item')";
-                } elseif ($hasProductNameCol) {
-                    $nameExpr = "COALESCE(NULLIF(p.name, ''), NULLIF(si.product_name, ''), 'Item')";
-                } elseif ($hasNameCol) {
-                    $nameExpr = "COALESCE(NULLIF(p.name, ''), NULLIF(si.name, ''), 'Item')";
-                }
-
-                $priceExpr = "0";
-                if (in_array('price', $cols) && in_array('unit_price', $cols)) {
-                    $priceExpr = "COALESCE(si.price, si.unit_price, 0)";
-                } elseif (in_array('price', $cols)) {
-                    $priceExpr = "COALESCE(si.price, 0)";
-                } elseif (in_array('unit_price', $cols)) {
-                    $priceExpr = "COALESCE(si.unit_price, 0)";
-                }
+                list($nameExpr, $priceExpr) = buildSaleItemsSelectExpressions($cols);
 
                 $stmtI = $conn->prepare("SELECT si.*, {$nameExpr} as product_name, {$priceExpr} as price FROM `{$foundItemsTable}` si LEFT JOIN `products` p ON si.product_id = p.id WHERE si.`$linkCol` = ?");
                 $stmtI->bind_param("i", $saleId);
@@ -581,7 +689,8 @@ if ($method === 'GET') {
         respond(200, ['success'=>true, 'sale'=>$saleRow, 'items'=>$itemsForReceipt, 'receipt_html'=>$receipt_html]);
     } catch (Exception $e) {
         $conn->rollback();
-        respond(500, ['success'=>false,'message'=>$e->getMessage()]);
+        $code = ($e->getCode() === 400) ? 400 : 500;
+        respond($code, ['success'=>false,'message'=>$e->getMessage()]);
     }
 } elseif ($method === 'DELETE') {
     $id = $_GET['id'] ?? null;
@@ -593,25 +702,62 @@ if ($method === 'GET') {
         $conn->begin_transaction();
 
         $foundItemsTable = findSaleItemsTable($conn);
+        $stockCol = resolveProductStockColumn($conn);
         if ($foundItemsTable) {
-            $linkCol = null;
             $cols = getTableColumns($conn, $foundItemsTable);
-            foreach (['sale_id','invoice_id','order_id'] as $cand) {
-                foreach ($cols as $c) {
-                    if (strtolower($c) === strtolower($cand)) { $linkCol = $c; break 2; }
-                }
-            }
+            $linkCol = findMatchingColumn($cols, ['sale_id','invoice_id','order_id']);
 
             if ($linkCol) {
+                // Restore product stock before deleting sale items
+                $prodIdCol = findMatchingColumn($cols, ['product_id','pid','item_id']);
+                $qtyCol = findMatchingColumn($cols, ['quantity','qty','q']);
+                if ($stockCol && $prodIdCol && $qtyCol) {
+                    $selStmt = $conn->prepare("SELECT `{$prodIdCol}` AS pid, `{$qtyCol}` AS qty FROM `{$foundItemsTable}` WHERE `{$linkCol}` = ?");
+                    if ($selStmt) {
+                        $selStmt->bind_param("i", $id);
+                        if ($selStmt->execute()) {
+                            $selRes = $selStmt->get_result();
+                            $restoreStmt = $conn->prepare("UPDATE `products` SET `{$stockCol}` = COALESCE(`{$stockCol}`, 0) + ? WHERE `id` = ?");
+                            if ($restoreStmt) {
+                                while ($row = $selRes->fetch_assoc()) {
+                                    $pid = intval($row['pid'] ?? 0);
+                                    $qty = intval($row['qty'] ?? 0);
+                                    if ($pid > 0 && $qty > 0) {
+                                        $restoreStmt->bind_param("ii", $qty, $pid);
+                                        $restoreStmt->execute();
+                                    }
+                                }
+                                $restoreStmt->close();
+                            }
+                        }
+                        $selStmt->close();
+                    }
+                }
+
                 $stmt = $conn->prepare("DELETE FROM `{$foundItemsTable}` WHERE `{$linkCol}` = ?");
-                $stmt->bind_param("i", $id);
-                $stmt->execute();
+                if ($stmt) {
+                    $stmt->bind_param("i", $id);
+                    if (!$stmt->execute()) {
+                        $err = $stmt->error ?: $conn->error;
+                        $stmt->close();
+                        throw new Exception("Failed to delete sale items: " . $err);
+                    }
+                    $stmt->close();
+                }
             }
         }
         
         $stmt = $conn->prepare("DELETE FROM `sales` WHERE `id` = ?");
+        if (!$stmt) {
+            throw new Exception("Failed to prepare sale delete: " . $conn->error);
+        }
         $stmt->bind_param("i", $id);
-        $stmt->execute();
+        if (!$stmt->execute()) {
+            $err = $stmt->error ?: $conn->error;
+            $stmt->close();
+            throw new Exception("Failed to delete sale: " . $err);
+        }
+        $stmt->close();
 
         $conn->commit();
         respond(200, ['success' => true, 'message' => 'Sale deleted successfully.']);

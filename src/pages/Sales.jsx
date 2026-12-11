@@ -134,6 +134,15 @@ const Sales = ({ user: incomingUser }) => {
     }
   };
 
+  const refreshProducts = async () => {
+    try {
+      const pRes = await axios.get(`${API_BASE_URL}/server/api/products.php`);
+      setProducts(parseProductsFromResponse(pRes.data));
+    } catch (err) {
+      console.error("Failed to refresh products:", err);
+    }
+  };
+
   const parseProductsFromResponse = (resData) => {
     if (!resData) return [];
     if (Array.isArray(resData)) return resData;
@@ -445,12 +454,15 @@ const handleProcessSale = async () => {
     return;
   }
 
+  const hasRegisteredCustomer = Boolean(selectedCustomer && Number(selectedCustomer.id) > 0);
   const payload = {
     user_id: user?.id ?? fallbackUser.id,
-    customer_id: selectedCustomer ? selectedCustomer.id : null,
+    customer_id: hasRegisteredCustomer ? Number(selectedCustomer.id) : null,
     customer_name: selectedCustomer ? (selectedCustomer.full_name ?? selectedCustomer.name) : "Walk-in",
-    is_gst_customer: selectedCustomer ? selectedCustomer.is_gst_registered : isGstCustomer,
-    gst_number: selectedCustomer ? selectedCustomer.gstin : gstNumberToSend,
+    is_gst_customer: hasRegisteredCustomer && selectedCustomer.is_gst_registered !== undefined
+      ? Boolean(Number(selectedCustomer.is_gst_registered))
+      : Boolean(isGstCustomer),
+    gst_number: hasRegisteredCustomer && selectedCustomer.gstin ? selectedCustomer.gstin : gstNumberToSend,
     total_amount: subtotal,
     discount: Number(discount || 0),
     payable_amount: payable,
@@ -524,6 +536,7 @@ const handleProcessSale = async () => {
       setDiscount(0);
       setShowPaymentModal(false);
       resetPaymentForm();
+      refreshProducts();
 
       let toPrintHtml = null;
       if (receiptHtmlFromServer && typeof receiptHtmlFromServer === "string") {

@@ -8,7 +8,7 @@ $dbName = 'rajugda1_sbrpos_db';
 $dbUser = 'rajugda1_sbr';
 $dbPass = 'BOHPM6139n@';
 
-$allowed_origin = 'https://rajugariventures.com';
+$allowed_origin = 'https://pos.sribalajirenewables.com';
 header("Content-Type: application/json; charset=utf-8");
 function respond($code, $payload) {
     http_response_code($code);
@@ -50,29 +50,74 @@ try {
         respond(404, ['success' => false, 'message' => 'Sale not found']);
     }
 
-    // 2. Update the main sales record
+    // 2. Restore stock from existing sale items before replacing them
+    $oldItemsStmt = $pdo->prepare("SELECT product_id, quantity FROM `sale_items` WHERE sale_id = ?");
+    $oldItemsStmt->execute([$saleId]);
+    $oldItems = $oldItemsStmt->fetchAll();
+    $restoreStmt = $pdo->prepare("UPDATE `products` SET stock_level = COALESCE(stock_level, 0) + ? WHERE id = ?");
+    foreach ($oldItems as $oldItem) {
+        $oldPid = intval($oldItem['product_id'] ?? 0);
+        $oldQty = intval($oldItem['quantity'] ?? 0);
+        if ($oldPid > 0 && $oldQty > 0) {
+            $restoreStmt->execute([$oldQty, $oldPid]);
+        }
+    }
+
+    // 3. Update the main sales record
     $totalAmount = array_reduce($data['cart_items'], function($sum, $item) {
         return $sum + (floatval($item['price'] ?? 0) * intval($item['quantity'] ?? 0));
     }, 0);
     $discount = floatval($data['discount'] ?? $existingSale['discount'] ?? 0);
-    $payableAmount = $totalAmount - $discount;
+    $payableAmount = max(0, $totalAmount - $discount);
 
     $updateSql = "UPDATE `sales` SET total_amount = ?, discount = ?, payable_amount = ?, updated_at = NOW() WHERE id = ?";
     $stmt = $pdo->prepare($updateSql);
     $stmt->execute([$totalAmount, $discount, $payableAmount, $saleId]);
 
-    // 3. Delete existing sale items
+    // 4. Delete existing sale items
     $stmt = $pdo->prepare("DELETE FROM `sale_items` WHERE sale_id = ?");
     $stmt->execute([$saleId]);
 
-    // 4. Insert new (updated) sale items
-    $stmt = $pdo->prepare("INSERT INTO `sale_items` (sale_id, product_id, product_name, quantity, price) VALUES (?, ?, ?, ?, ?)");
+    // 5. Insert new (updated) sale items and deduct updated product stock
+    $colsStmt = $pdo->query("SHOW COLUMNS FROM `sale_items`");
+    $saleItemCols = $colsStmt ? $colsStmt->fetchAll(PDO::FETCH_COLUMN) : [];
+    $hasUnitPrice = in_array('unit_price', $saleItemCols);
+    $hasPrice = in_array('price', $saleItemCols);
+    $hasProductName = in_array('product_name', $saleItemCols);
+
+    $insCols = ['sale_id', 'product_id', 'quantity'];
+    if ($hasProductName) $insCols[] = 'product_name';
+    if ($hasUnitPrice) $insCols[] = 'unit_price';
+    if ($hasPrice) $insCols[] = 'price';
+    $placeholders = implode(', ', array_fill(0, count($insCols), '?'));
+    $stmt = $pdo->prepare("INSERT INTO `sale_items` (" . implode(', ', $insCols) . ") VALUES ($placeholders)");
+
+    $chkStockStmt = $pdo->prepare("SELECT id, name, stock_level FROM `products` WHERE id = ? FOR UPDATE");
+    $deductStmt = $pdo->prepare("UPDATE `products` SET stock_level = stock_level - ? WHERE id = ?");
+
     foreach ($data['cart_items'] as $item) {
-        $product_id = $item['id'] ?? null;
-        $product_name = $item['name'] ?? 'Unknown Product';
-        $quantity = $item['quantity'] ?? 1;
-        $price = $item['price'] ?? 0;
-        $stmt->execute([$saleId, $product_id, $product_name, $quantity, $price]);
+        $product_id = intval($item['id'] ?? $item['product_id'] ?? 0);
+        $product_name = $item['name'] ?? $item['product_name'] ?? 'Unknown Product';
+        $quantity = intval($item['quantity'] ?? 1);
+        $price = floatval($item['price'] ?? $item['unit_price'] ?? 0);
+
+        if ($product_id > 0 && $quantity > 0) {
+            $chkStockStmt->execute([$product_id]);
+            $prodRow = $chkStockStmt->fetch();
+            if ($prodRow) {
+                $avail = intval($prodRow['stock_level'] ?? 0);
+                if ($avail < $quantity) {
+                    throw new Exception("Insufficient stock for '" . ($prodRow['name'] ?? $product_name) . "'. Available: {$avail}, Requested: {$quantity}", 400);
+                }
+                $deductStmt->execute([$quantity, $product_id]);
+            }
+        }
+
+        $vals = [$saleId, $product_id > 0 ? $product_id : null, $quantity];
+        if ($hasProductName) $vals[] = $product_name;
+        if ($hasUnitPrice) $vals[] = $price;
+        if ($hasPrice) $vals[] = $price;
+        $stmt->execute($vals);
     }
 
     $pdo->commit();
@@ -81,6 +126,7 @@ try {
 } catch (Exception $e) {
     $pdo->rollBack();
     error_log("Edit sale error: " . $e->getMessage());
-    respond(500, ['success' => false, 'message' => 'Failed to update sale: ' . $e->getMessage()]);
+    $code = ($e->getCode() === 400) ? 400 : 500;
+    respond($code, ['success' => false, 'message' => 'Failed to update sale: ' . $e->getMessage()]);
 }
 ?>
