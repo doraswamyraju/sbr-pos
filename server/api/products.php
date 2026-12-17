@@ -9,6 +9,30 @@ include '../db_connect.php';
 /** @var mysqli $conn */
 include '../sms_sync_helper.php';
 
+function isNonAdminUser($conn, $data) {
+    $userId = isset($data['user_id']) && is_numeric($data['user_id']) ? intval($data['user_id']) : 0;
+    if ($userId > 0) {
+        $stmt = $conn->prepare("SELECT role FROM users WHERE id = ? LIMIT 1");
+        if ($stmt) {
+            $stmt->bind_param("i", $userId);
+            if ($stmt->execute()) {
+                $res = $stmt->get_result();
+                if ($res && ($row = $res->fetch_assoc())) {
+                    $role = strtolower((string)($row['role'] ?? ''));
+                    $stmt->close();
+                    return (strpos($role, 'admin') === false && strpos($role, 'super') === false);
+                }
+            }
+            $stmt->close();
+        }
+    }
+    if (isset($data['user_role'])) {
+        $role = strtolower((string)$data['user_role']);
+        return (strpos($role, 'admin') === false && strpos($role, 'super') === false);
+    }
+    return false;
+}
+
 $method = $_SERVER['REQUEST_METHOD'];
 
 try {
@@ -60,7 +84,9 @@ try {
             $name = trim($data['name'] ?? '');
             $description = trim($data['description'] ?? '');
             $price = isset($data['price']) && $data['price'] !== '' ? floatval($data['price']) : 0.0;
-            $stock_level = isset($data['stock_level']) && $data['stock_level'] !== '' ? intval($data['stock_level']) : 0;
+            $isNonAdmin = isNonAdminUser($conn, $data);
+            // Non-admin users (e.g. store_incharge) start new products with 0 stock and must use Purchases to add quantity
+            $stock_level = $isNonAdmin ? 0 : (isset($data['stock_level']) && $data['stock_level'] !== '' ? intval($data['stock_level']) : 0);
             $min_stock_level = isset($data['min_stock_level']) && $data['min_stock_level'] !== '' ? intval($data['min_stock_level']) : 0;
             $sku = trim($data['sku'] ?? '');
             $category = trim($data['category'] ?? '');
@@ -141,6 +167,7 @@ try {
             }
 
             $id = intval($_GET['id']);
+            $isNonAdmin = isNonAdminUser($conn, $data);
 
             // Check if partial bulk update vs full product update
             $hasName = isset($data['name']);
@@ -155,9 +182,27 @@ try {
                 $category = trim($data['category'] ?? '');
                 $supplier_id = (!empty($data['supplier_id']) && is_numeric($data['supplier_id']) && intval($data['supplier_id']) > 0) ? intval($data['supplier_id']) : null;
 
-                $sql = "UPDATE products SET name=?, description=?, price=?, stock_level=?, min_stock_level=?, category=?";
-                $types = "ssdiis";
-                $params = [$name, $description, $price, $stock_level, $min_stock_level, $category];
+                if ($isNonAdmin) {
+                    // Non-admin cannot overwrite stock_level directly; keep current DB stock_level
+                    $curStmt = $conn->prepare("SELECT stock_level FROM products WHERE id = ? LIMIT 1");
+                    if ($curStmt) {
+                        $curStmt->bind_param("i", $id);
+                        if ($curStmt->execute()) {
+                            $curRes = $curStmt->get_result();
+                            if ($curRes && ($curRow = $curRes->fetch_assoc())) {
+                                $stock_level = intval($curRow['stock_level'] ?? 0);
+                            }
+                        }
+                        $curStmt->close();
+                    }
+                    $sql = "UPDATE products SET name=?, description=?, price=?, min_stock_level=?, category=?";
+                    $types = "ssdis";
+                    $params = [$name, $description, $price, $min_stock_level, $category];
+                } else {
+                    $sql = "UPDATE products SET name=?, description=?, price=?, stock_level=?, min_stock_level=?, category=?";
+                    $types = "ssdiis";
+                    $params = [$name, $description, $price, $stock_level, $min_stock_level, $category];
+                }
 
                 if ($sku !== null) {
                     $sql .= ", sku=?";
@@ -220,14 +265,16 @@ try {
                     $types .= "d";
                     $params[] = floatval($data['price']);
                 }
-                if (isset($data['stock']) && is_numeric($data['stock'])) {
-                    $setClauses[] = "stock_level = ?";
-                    $types .= "i";
-                    $params[] = intval($data['stock']);
-                } else if (isset($data['stock_delta']) && is_numeric($data['stock_delta'])) {
-                    $setClauses[] = "stock_level = stock_level + ?";
-                    $types .= "i";
-                    $params[] = intval($data['stock_delta']);
+                if (!$isNonAdmin) {
+                    if (isset($data['stock']) && is_numeric($data['stock'])) {
+                        $setClauses[] = "stock_level = ?";
+                        $types .= "i";
+                        $params[] = intval($data['stock']);
+                    } else if (isset($data['stock_delta']) && is_numeric($data['stock_delta'])) {
+                        $setClauses[] = "stock_level = stock_level + ?";
+                        $types .= "i";
+                        $params[] = intval($data['stock_delta']);
+                    }
                 }
                 if (isset($data['min_stock_level']) && is_numeric($data['min_stock_level'])) {
                     $setClauses[] = "min_stock_level = ?";
@@ -236,6 +283,11 @@ try {
                 }
 
                 if (empty($setClauses)) {
+                    if ($isNonAdmin && (isset($data['stock']) || isset($data['stock_delta']))) {
+                        http_response_code(403);
+                        echo json_encode(["error" => "Store In-Charge cannot directly edit stock quantities."]);
+                        break;
+                    }
                     echo json_encode(["message" => "No fields to update."]);
                     break;
                 }

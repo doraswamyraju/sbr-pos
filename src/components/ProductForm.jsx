@@ -4,13 +4,17 @@ import React, { useState, useEffect } from 'react';
 import axios from 'axios';
 import BarcodeModal from './BarcodeModal';
 import { FaBarcode } from 'react-icons/fa';
+import { getStoredUser, isUserAdmin } from '../utils/roles';
 
-const ProductForm = ({ onProductAdded, initialData }) => {
+const ProductForm = ({ onProductAdded, initialData, currentUser, isAdmin: incomingIsAdmin }) => {
+  const resolvedUser = currentUser || getStoredUser();
+  const isAdmin = typeof incomingIsAdmin === 'boolean' ? incomingIsAdmin : isUserAdmin(resolvedUser);
+
   const [formData, setFormData] = useState({
     name: initialData?.name || '',
     description: initialData?.description || '',
     price: initialData?.price || '',
-    stock_level: initialData?.stock_level ?? '',
+    stock_level: initialData?.id ? (initialData?.stock_level ?? 0) : (isAdmin ? '' : 0),
     min_stock_level: initialData?.min_stock_level ?? 0,
     sku: initialData?.sku || '',
     category: initialData?.category || '',
@@ -24,16 +28,17 @@ const ProductForm = ({ onProductAdded, initialData }) => {
       name: initialData?.name || '',
       description: initialData?.description || '',
       price: initialData?.price || '',
-      stock_level: initialData?.stock_level ?? '',
+      stock_level: initialData?.id ? (initialData?.stock_level ?? 0) : (isAdmin ? '' : 0),
       min_stock_level: initialData?.min_stock_level ?? 0,
       sku: initialData?.sku || '',
       category: initialData?.category || '',
       supplier_id: initialData?.supplier_id || ''
     });
-  }, [initialData]);
+  }, [initialData, isAdmin]);
 
   const handleChange = (e) => {
     const { name, value } = e.target;
+    if (name === 'stock_level' && !isAdmin) return;
     setFormData(prevState => ({
       ...prevState,
       [name]: value
@@ -43,10 +48,20 @@ const ProductForm = ({ onProductAdded, initialData }) => {
   const handleSubmit = async (e) => {
     e.preventDefault();
     try {
+      let payload = { ...formData, user_id: resolvedUser?.id ?? null };
+      if (!isAdmin) {
+        if (initialData?.id) {
+          const { stock_level, ...rest } = payload;
+          payload = rest;
+        } else {
+          payload.stock_level = 0;
+        }
+      }
+
       if (initialData?.id) {
-        await axios.put(`${API_BASE_URL}/server/api/products.php?id=${initialData.id}`, formData);
+        await axios.put(`${API_BASE_URL}/server/api/products.php?id=${initialData.id}`, payload);
       } else {
-        await axios.post(`${API_BASE_URL}/server/api/products.php`, formData);
+        await axios.post(`${API_BASE_URL}/server/api/products.php`, payload);
       }
       if (onProductAdded) {
         onProductAdded();
@@ -103,11 +118,24 @@ const ProductForm = ({ onProductAdded, initialData }) => {
                 type="number"
                 id="stock_level"
                 name="stock_level"
-                value={formData.stock_level}
+                value={isAdmin ? formData.stock_level : (initialData?.id ? (formData.stock_level ?? 0) : 0)}
                 onChange={handleChange}
-                className="px-4 py-2 border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
-                required
+                readOnly={!isAdmin}
+                disabled={!isAdmin}
+                className={`px-4 py-2 border rounded-lg focus:outline-none ${
+                  !isAdmin
+                    ? 'bg-gray-100 text-gray-500 cursor-not-allowed'
+                    : 'focus:ring-2 focus:ring-blue-500'
+                }`}
+                required={isAdmin}
               />
+              {!isAdmin && (
+                <p className="text-xs text-amber-700 mt-1">
+                  {initialData?.id
+                    ? 'Stock quantity cannot be edited directly. Use Record Purchase to add stock or Sales to reduce stock.'
+                    : 'New products start with 0 stock. Use Record Purchase to add quantity.'}
+                </p>
+              )}
             </div>
             <div className="flex flex-col">
               <label htmlFor="min_stock_level" className="text-gray-700 font-semibold mb-1">

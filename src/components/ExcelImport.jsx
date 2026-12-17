@@ -3,6 +3,7 @@ import { API_BASE_URL } from '../config';
 import React, { useState } from 'react';
 import * as XLSX from 'xlsx';
 import axios from 'axios';
+import { getStoredUser } from '../utils/roles';
 
 const ExcelImport = ({
   type = 'products', // 'products' or 'leads'
@@ -217,7 +218,8 @@ const ExcelImport = ({
     setUploading(true);
     setMessage('');
     try {
-      const payload = isProducts ? { products: rows } : { rows: rows };
+      const userId = getStoredUser()?.id ?? null;
+      const payload = isProducts ? { products: rows, user_id: userId } : { rows: rows, user_id: userId };
       console.log('Posting to', TARGET_JSON_ENDPOINT, 'payload sample:', rows[0]);
       const res = await axios.post(TARGET_JSON_ENDPOINT, payload, {
         headers: { 'Content-Type': 'application/json' },

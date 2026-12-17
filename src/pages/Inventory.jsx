@@ -7,8 +7,11 @@ import PurchaseManagement from '../components/PurchaseManagement';
 import Modal from '../components/common/Modal';
 import ProductForm from '../components/ProductForm';
 import BOMManagement from '../components/BOMManagement';
+import { getStoredUser, isUserAdmin } from '../utils/roles';
 
 const Inventory = ({ currentUser }) => {
+    const resolvedUser = currentUser || getStoredUser();
+    const isAdmin = isUserAdmin(resolvedUser);
     const [products, setProducts] = useState([]);
     const [suppliers, setSuppliers] = useState([]);
     const [loading, setLoading] = useState(true);
@@ -47,6 +50,8 @@ const Inventory = ({ currentUser }) => {
                 suppliers={suppliers}
                 onDataChange={fetchData}
                 onAddProduct={() => setShowNewProductModal(true)}
+                currentUser={resolvedUser}
+                isAdmin={isAdmin}
             />
 
             {showPurchaseModal && (
@@ -69,6 +74,8 @@ const Inventory = ({ currentUser }) => {
                             fetchData();
                         }}
                         initialData={null}
+                        currentUser={resolvedUser}
+                        isAdmin={isAdmin}
                     />
                 </Modal>
             )}

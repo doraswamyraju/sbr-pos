@@ -9,6 +9,28 @@ if ($data === null) {
     exit;
 }
 
+// Restrict bulk import if called by a non-admin user (e.g. store_incharge)
+$userId = isset($data['user_id']) && is_numeric($data['user_id']) ? intval($data['user_id']) : 0;
+if ($userId > 0 && isset($conn)) {
+    $uStmt = $conn->prepare("SELECT role FROM users WHERE id = ? LIMIT 1");
+    if ($uStmt) {
+        $uStmt->bind_param("i", $userId);
+        if ($uStmt->execute()) {
+            $uRes = $uStmt->get_result();
+            if ($uRes && ($uRow = $uRes->fetch_assoc())) {
+                $role = strtolower((string)($uRow['role'] ?? ''));
+                if (strpos($role, 'admin') === false && strpos($role, 'super') === false) {
+                    $uStmt->close();
+                    http_response_code(403);
+                    echo json_encode(["error" => "Bulk import is restricted to Admin users."]);
+                    exit;
+                }
+            }
+        }
+        $uStmt->close();
+    }
+}
+
 $products = $data['products'] ?? $data['rows'] ?? $data;
 if (!is_array($products)) {
     http_response_code(400);

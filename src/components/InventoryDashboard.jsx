@@ -26,8 +26,11 @@ import Modal from './common/Modal';
 import ProductForm from './ProductForm';
 import ExcelImport from './ExcelImport';
 import BarcodeModal from './BarcodeModal';
+import { getStoredUser, isUserAdmin } from '../utils/roles';
 
-const InventoryDashboard = ({ onRecordPurchase, onAddProduct, onOpenBOM, suppliers, onDataChange, products: parentProducts }) => {
+const InventoryDashboard = ({ onRecordPurchase, onAddProduct, onOpenBOM, suppliers, onDataChange, products: parentProducts, currentUser, isAdmin: incomingIsAdmin }) => {
+  const resolvedUser = currentUser || getStoredUser();
+  const isAdmin = typeof incomingIsAdmin === 'boolean' ? incomingIsAdmin : isUserAdmin(resolvedUser);
   const [products, setProducts] = useState(parentProducts || []);
   const [loading, setLoading] = useState(!parentProducts || parentProducts.length === 0);
   const [error, setError] = useState(null);
@@ -373,21 +376,30 @@ const InventoryDashboard = ({ onRecordPurchase, onAddProduct, onOpenBOM, supplie
 
   const submitBulkEdit = async () => {
     if (selectedProducts.length === 0) return;
+
+    const hasCategory = Boolean(bulkEdits.category);
+    const hasPrice = bulkEdits.price !== '' && !Number.isNaN(Number(bulkEdits.price));
+    if (!isAdmin && !hasCategory && !hasPrice) {
+      alert('Please enter a Category or Price to update.');
+      return;
+    }
+
     setBulkUpdating(true);
 
     const errors = [];
     for (const id of selectedProducts) {
       try {
-        const updateObj = {};
-        if (bulkEdits.category) updateObj.category = bulkEdits.category;
-        if (bulkEdits.price !== '') {
-          const priceValue = Number(bulkEdits.price);
-          if (!Number.isNaN(priceValue)) updateObj.price = priceValue;
+        const updateObj = { user_id: resolvedUser?.id ?? null };
+        if (hasCategory) updateObj.category = bulkEdits.category;
+        if (hasPrice) {
+          updateObj.price = Number(bulkEdits.price);
         }
-        if (bulkEdits.stockMode === 'set') {
-          updateObj.stock = Number(bulkEdits.stockDelta) || 0;
-        } else if (bulkEdits.stockMode === 'delta') {
-          updateObj.stock_delta = Number(bulkEdits.stockDelta) || 0;
+        if (isAdmin) {
+          if (bulkEdits.stockMode === 'set') {
+            updateObj.stock = Number(bulkEdits.stockDelta) || 0;
+          } else if (bulkEdits.stockMode === 'delta') {
+            updateObj.stock_delta = Number(bulkEdits.stockDelta) || 0;
+          }
         }
         await axios.put(`${API_BASE_URL}/server/api/products.php?id=${id}`, updateObj, {
           headers: { 'Content-Type': 'application/json' }
@@ -439,9 +451,11 @@ const InventoryDashboard = ({ onRecordPurchase, onAddProduct, onOpenBOM, supplie
             <button onClick={onRecordPurchase} className="w-full flex items-center justify-center px-4 py-2 bg-green-600 text-white rounded-lg shadow-md">
                 <FaShoppingCart className="mr-2" /> Record New Purchase
             </button>
-            <button onClick={() => setShowBulkImportModal(true)} className="w-full flex items-center justify-center px-4 py-2 bg-purple-600 text-white rounded-lg shadow-md">
-                <FaFileImport className="mr-2" /> Bulk Import
-            </button>
+            {isAdmin && (
+              <button onClick={() => setShowBulkImportModal(true)} className="w-full flex items-center justify-center px-4 py-2 bg-purple-600 text-white rounded-lg shadow-md">
+                  <FaFileImport className="mr-2" /> Bulk Import
+              </button>
+            )}
             <button onClick={handleBulkBarcode} disabled={selectedProducts.length === 0} className={`w-full flex items-center justify-center px-4 py-2 rounded-lg shadow-md ${selectedProducts.length === 0 ? 'bg-gray-200 text-gray-600 cursor-not-allowed' : 'bg-indigo-600 text-white'}`}>
                 <FaBarcode className="mr-2" /> Bulk Generate Barcodes
             </button>
@@ -496,9 +510,11 @@ const InventoryDashboard = ({ onRecordPurchase, onAddProduct, onOpenBOM, supplie
                 <button onClick={onRecordPurchase} className="flex items-center px-4 py-2 bg-green-600 text-white rounded-lg shadow-md hover:bg-green-700 transition-colors">
                     <FaShoppingCart className="mr-2" /> Record Purchase
                 </button>
-                <button onClick={() => setShowBulkImportModal(true)} className="flex items-center px-4 py-2 bg-purple-600 text-white rounded-lg shadow-md hover:bg-purple-700 transition-colors">
-                    <FaFileImport className="mr-2" /> Bulk Import
-                </button>
+                {isAdmin && (
+                  <button onClick={() => setShowBulkImportModal(true)} className="flex items-center px-4 py-2 bg-purple-600 text-white rounded-lg shadow-md hover:bg-purple-700 transition-colors">
+                      <FaFileImport className="mr-2" /> Bulk Import
+                  </button>
+                )}
                 <button onClick={handleBulkBarcode} disabled={selectedProducts.length === 0} className={`flex items-center px-4 py-2 rounded-lg shadow-md ${selectedProducts.length === 0 ? 'bg-gray-200 text-gray-600 cursor-not-allowed' : 'bg-indigo-600 text-white hover:bg-indigo-700'}`}>
                     <FaBarcode className="mr-2" /> Barcodes
                 </button>
@@ -713,6 +729,8 @@ const InventoryDashboard = ({ onRecordPurchase, onAddProduct, onOpenBOM, supplie
         }}>
           <ProductForm
             initialData={currentProduct}
+            currentUser={resolvedUser}
+            isAdmin={isAdmin}
             onProductAdded={() => {
               setIsFormModalOpen(false);
               setCurrentProduct(null);
@@ -731,7 +749,7 @@ const InventoryDashboard = ({ onRecordPurchase, onAddProduct, onOpenBOM, supplie
         />
       )}
 
-      {showBulkImportModal && (
+      {showBulkImportModal && isAdmin && (
         <Modal onClose={() => setShowBulkImportModal(false)}>
           <ExcelImport
             type="products"
@@ -756,17 +774,23 @@ const InventoryDashboard = ({ onRecordPurchase, onAddProduct, onOpenBOM, supplie
                 <label className="block text-sm font-medium text-gray-700">Price (set)</label>
                 <input type="number" value={bulkEdits.price} onChange={(e) => setBulkEdits((s) => ({ ...s, price: e.target.value }))} className="mt-1 block w-full border rounded px-3 py-2" />
               </div>
-              <div>
-                <label className="block text-sm font-medium text-gray-700">Stock</label>
-                <div className="mt-1 flex gap-2">
-                  <select value={bulkEdits.stockMode} onChange={(e) => setBulkEdits((s) => ({ ...s, stockMode: e.target.value }))} className="border rounded px-3 py-2">
-                    <option value="delta">Add (delta)</option>
-                    <option value="set">Set absolute</option>
-                  </select>
-                  <input type="number" value={bulkEdits.stockDelta} onChange={(e) => setBulkEdits((s) => ({ ...s, stockDelta: e.target.value }))} className="flex-1 border rounded px-3 py-2" />
+              {isAdmin ? (
+                <div>
+                  <label className="block text-sm font-medium text-gray-700">Stock</label>
+                  <div className="mt-1 flex gap-2">
+                    <select value={bulkEdits.stockMode} onChange={(e) => setBulkEdits((s) => ({ ...s, stockMode: e.target.value }))} className="border rounded px-3 py-2">
+                      <option value="delta">Add (delta)</option>
+                      <option value="set">Set absolute</option>
+                    </select>
+                    <input type="number" value={bulkEdits.stockDelta} onChange={(e) => setBulkEdits((s) => ({ ...s, stockDelta: e.target.value }))} className="flex-1 border rounded px-3 py-2" />
+                  </div>
+                  <p className="text-xs text-gray-500 mt-1">If you choose "Add (delta)" enter +5 or -3 to increment or decrement stock.</p>
                 </div>
-                <p className="text-xs text-gray-500 mt-1">If you choose "Add (delta)" enter +5 or -3 to increment or decrement stock.</p>
-              </div>
+              ) : (
+                <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded px-3 py-2">
+                  Stock quantity cannot be edited directly. Use Record Purchase to add stock or Sales to reduce stock.
+                </p>
+              )}
             </div>
             <div className="mt-4 flex items-center justify-end space-x-2">
               <button onClick={() => setBulkEditOpen(false)} className="px-4 py-2 rounded bg-gray-100">Cancel</button>
